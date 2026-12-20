@@ -1,0 +1,216 @@
+---
+- name: Deploy Nextcloud 30
+  hosts: nextcloud
+  become: true
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: /usr/bin/python3
+    release: "30.0.17"
+    archive: "nextcloud-{{ release }}.zip"
+    url: "https://download.nextcloud.com/server/releases/{{ archive }}"
+    root: /var/www/nextcloud
+    storage: /var/www/nextcloud-data
+    db_password: "{{ lookup('ansible.builtin.env', 'NC_DB_PASSWORD') }}"
+    admin_password: "{{ lookup('ansible.builtin.env', 'NC_ADMIN_PASSWORD') }}"
+  tasks:
+    - name: Require credentials and domain
+      ansible.builtin.assert:
+        that:
+          - db_password | length >= 20
+          - admin_password | length >= 20
+          - nc_domain is defined
+      no_log: true
+
+    - name: Wait for SSH and Python
+      ansible.builtin.wait_for_connection:
+        timeout: 180
+
+    - name: Install system packages and PHP extensions
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 240
+        state: present
+        name:
+          - acl
+          - unzip
+          - ca-certificates
+          - apache2
+          - postgresql-16
+          - python3-psycopg2
+          - php8.3-cli
+          - php8.3-common
+          - libapache2-mod-php8.3
+          - php8.3-curl
+          - php8.3-gd
+          - php8.3-intl
+          - php8.3-mbstring
+          - php8.3-xml
+          - php8.3-zip
+          - php8.3-pgsql
+          - php8.3-bcmath
+
+    - name: Start PostgreSQL
+      ansible.builtin.service:
+        name: postgresql
+        state: started
+        enabled: true
+
+    - name: Create the application role without rotating an existing password
+      become_user: postgres
+      community.postgresql.postgresql_user:
+        name: nextcloud
+        password: "{{ db_password }}"
+        no_password_changes: true
+        state: present
+      no_log: true
+
+    - name: Create the application database
+      become_user: postgres
+      community.postgresql.postgresql_db:
+        name: nextcloud
+        owner: nextcloud
+        state: present
+
+    - name: Check whether Nextcloud is configured
+      ansible.builtin.stat:
+        path: "{{ root }}/config/config.php"
+      register: config
+
+    - name: Initial installation only
+      when: not config.stat.exists
+      block:
+        - name: Download the official ZIP and verify SHA256
+          ansible.builtin.get_url:
+            url: "{{ url }}"
+            checksum: "sha256:{{ url }}.sha256"
+            dest: "/var/tmp/{{ archive }}"
+            mode: "0644"
+            timeout: 120
+          register: download
+          retries: 3
+          delay: 5
+          until: download is succeeded
+
+        - name: Extract as the web service account
+          ansible.builtin.unarchive:
+            src: "/var/tmp/{{ archive }}"
+            dest: /var/www/
+            remote_src: true
+            owner: www-data
+            group: www-data
+
+        - name: Keep user data outside DocumentRoot
+          ansible.builtin.file:
+            path: "{{ storage }}"
+            state: directory
+            owner: www-data
+            group: www-data
+            mode: "0750"
+
+        - name: Install Nextcloud via occ
+          become_user: www-data
+          ansible.builtin.command:
+            chdir: "{{ root }}"
+            creates: "{{ root }}/config/config.php"
+            argv:
+              - php
+              - occ
+              - maintenance:install
+              - --database
+              - pgsql
+              - --database-host
+              - 127.0.0.1
+              - --database-name
+              - nextcloud
+              - --database-user
+              - nextcloud
+              - --database-pass
+              - "{{ db_password }}"
+              - --admin-user
+              - admin
+              - --admin-pass
+              - "{{ admin_password }}"
+              - --data-dir
+              - "{{ storage }}"
+          no_log: true
+
+    - name: Read current trusted domains
+      become_user: www-data
+      ansible.builtin.command:
+        argv: [php, "{{ root }}/occ", "config:system:get", trusted_domains]
+      changed_when: false
+      register: trusted
+
+    - name: Set public IP and DNS name only when needed
+      become_user: www-data
+      ansible.builtin.command:
+        argv: [php, "{{ root }}/occ", "config:system:set", trusted_domains, "{{ item.index }}", "--value={{ item.host }}"]
+      loop:
+        - { index: 0, host: "{{ inventory_hostname }}" }
+        - { index: 1, host: "{{ nc_domain }}" }
+      when: (trusted.stdout_lines[item.index] | default('')) != item.host
+
+    - name: Enable the required Apache modules
+      community.general.apache2_module:
+        name: "{{ item }}"
+        state: present
+      loop: [rewrite, headers, env, dir, mime]
+      notify: Reload Apache
+
+    - name: Configure PHP limits
+      ansible.builtin.copy:
+        dest: /etc/php/8.3/apache2/conf.d/99-nextcloud.ini
+        mode: "0644"
+        content: |
+          memory_limit = 512M
+          upload_max_filesize = 128M
+          post_max_size = 132M
+      notify: Reload Apache
+
+    - name: Render Apache site
+      ansible.builtin.template:
+        src: nextcloud.conf.j2
+        dest: /etc/apache2/sites-available/nextcloud.conf
+        mode: "0644"
+      notify: Reload Apache
+
+    - name: Disable default site
+      ansible.builtin.file:
+        path: /etc/apache2/sites-enabled/000-default.conf
+        state: absent
+      notify: Reload Apache
+
+    - name: Enable Nextcloud site
+      ansible.builtin.file:
+        src: /etc/apache2/sites-available/nextcloud.conf
+        path: /etc/apache2/sites-enabled/nextcloud.conf
+        state: link
+      notify: Reload Apache
+
+    - name: Start Apache
+      ansible.builtin.service:
+        name: apache2
+        enabled: true
+        state: started
+
+    - name: Apply pending Apache changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Verify the login page for both Host headers
+      ansible.builtin.uri:
+        url: http://127.0.0.1/index.php/login
+        headers:
+          Host: "{{ item }}"
+        follow_redirects: none
+        status_code: 200
+        return_content: true
+        use_proxy: false
+      loop: ["{{ inventory_hostname }}", "{{ nc_domain }}"]
+      register: page
+      failed_when: page.status != 200 or 'nextcloud' not in (page.content | default('') | lower)
+  handlers:
+    - name: Reload Apache
+      ansible.builtin.service:
+        name: apache2
+        state: reloaded

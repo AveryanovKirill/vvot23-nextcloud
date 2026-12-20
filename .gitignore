@@ -1,0 +1,13 @@
+.terraform/
+*.tfstate*
+*.tfvars*
+*.tfplan
+*.pem
+*.key
+.env*
+*.retry
+inventory.ini
+authorized_key.json
+local/
+crash.log
+*.tfrc
